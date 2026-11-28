@@ -233,7 +233,7 @@ pub fn claude_build_chat_completions_body(
                     })]
                 }
                 MessageContent::ToolCalls(MessageContentToolCalls {
-                    tool_results, text, sequence,
+                    tool_results, text, sequence, ..
                 }) => {
                     if !sequence {
                         // Single round: all tool_uses in one assistant msg,

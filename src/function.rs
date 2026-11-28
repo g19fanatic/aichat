@@ -10,7 +10,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs,
     time::Duration,
     sync::OnceLock,
@@ -169,24 +169,34 @@ type CallConfig = (String, String, Vec<String>, HashMap<String, String>);
 
 impl ToolCall {
     pub fn dedup(calls: Vec<Self>) -> Vec<Self> {
-        let mut new_calls = vec![];
-        let mut seen_ids = HashSet::new();
-        let mut seen_signatures = HashSet::new();
+        let mut new_calls: Vec<Self> = vec![];
+        let mut seen_ids: HashMap<String, usize> = HashMap::new();
+        let mut seen_signatures: HashMap<String, usize> = HashMap::new();
 
         for call in calls.into_iter().rev() {
             let sig = format!("{}:{}", call.name, call.arguments);
-            if let Some(id) = &call.id {
-                if !seen_ids.contains(id) {
-                    seen_ids.insert(id.clone());
-                    if seen_signatures.insert(sig) {
-                        new_calls.push(call);
-                    }
+            let dup_idx = call
+                .id
+                .as_ref()
+                .and_then(|id| seen_ids.get(id).copied())
+                .or_else(|| seen_signatures.get(&sig).copied());
+            if let Some(idx) = dup_idx {
+                if new_calls[idx].extra_content.is_none()
+                    && call.extra_content.as_ref().is_some_and(|v| !v.is_null())
+                {
+                    new_calls[idx].extra_content = call.extra_content;
                 }
-            } else {
-                if seen_signatures.insert(sig) {
-                    new_calls.push(call);
+                if let Some(id) = call.id {
+                    seen_ids.entry(id).or_insert(idx);
                 }
+                continue;
             }
+            let idx = new_calls.len();
+            if let Some(id) = &call.id {
+                seen_ids.insert(id.clone(), idx);
+            }
+            seen_signatures.insert(sig, idx);
+            new_calls.push(call);
         }
 
         new_calls.reverse();
@@ -203,7 +213,49 @@ impl ToolCall {
     }
 
     pub fn with_extra_content(mut self, extra_content: Option<Value>) -> Self {
-        self.extra_content = extra_content;
+        self.extra_content = extra_content.filter(|v| !v.is_null());
+        self
+    }
+
+    pub fn thought_signature(&self) -> Option<&str> {
+        let extra = self.extra_content.as_ref()?;
+        extra
+            .get("google")
+            .and_then(|g| {
+                g.get("thought_signature")
+                    .or_else(|| g.get("thoughtSignature"))
+            })
+            .or_else(|| {
+                extra
+                    .get("thought_signature")
+                    .or_else(|| extra.get("thoughtSignature"))
+            })
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn with_thought_signature(mut self, signature: Option<String>) -> Self {
+        if let Some(sig) = signature.filter(|s| !s.is_empty()) {
+            match &mut self.extra_content {
+                Some(Value::Object(map)) => {
+                    let google = map
+                        .entry("google".to_string())
+                        .or_insert_with(|| json!({}));
+                    if let Some(google_obj) = google.as_object_mut() {
+                        google_obj.insert("thought_signature".to_string(), Value::String(sig));
+                    } else {
+                        *google = json!({ "thought_signature": sig });
+                    }
+                }
+                _ => {
+                    self.extra_content = Some(json!({
+                        "google": {
+                            "thought_signature": sig,
+                        }
+                    }));
+                }
+            }
+        }
         self
     }
 
@@ -559,5 +611,36 @@ mod tests {
         for (i, call) in deduped.iter().enumerate() {
             assert_eq!(call.name, format!("func_{i}"), "dedup must preserve order at index {i}");
         }
+    }
+
+    #[test]
+    fn test_tool_call_thought_signature_helpers_and_dedup() {
+        let call = ToolCall::new("get_weather".into(), json!({"city": "NYC"}), Some("c1".into()))
+            .with_thought_signature(Some("sig_abc".into()));
+        assert_eq!(call.thought_signature(), Some("sig_abc"));
+        assert_eq!(
+            call.extra_content,
+            Some(json!({ "google": { "thought_signature": "sig_abc" } }))
+        );
+
+        // Null extra_content is ignored
+        let null_call = ToolCall::new("f".into(), json!({}), None).with_extra_content(Some(Value::Null));
+        assert!(null_call.extra_content.is_none());
+        assert!(null_call.thought_signature().is_none());
+
+        // Preserves other fields in extra_content when adding thought_signature
+        let merged = ToolCall::new("f".into(), json!({}), None)
+            .with_extra_content(Some(json!({ "vendor": { "k": 1 } })))
+            .with_thought_signature(Some("sig_xyz".into()));
+        assert_eq!(merged.thought_signature(), Some("sig_xyz"));
+        assert_eq!(merged.extra_content.as_ref().unwrap()["vendor"]["k"], 1);
+
+        // dedup preserves extra_content from dropped earlier duplicate
+        let dup1 = ToolCall::new("dup_fn".into(), json!({"a": 1}), Some("id_1".into()))
+            .with_thought_signature(Some("sig_keep".into()));
+        let dup2 = ToolCall::new("dup_fn".into(), json!({"a": 1}), Some("id_2".into()));
+        let deduped = ToolCall::dedup(vec![dup1, dup2]);
+        assert_eq!(deduped.len(), 1);
+        assert_eq!(deduped[0].thought_signature(), Some("sig_keep"));
     }
 }

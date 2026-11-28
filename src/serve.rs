@@ -833,22 +833,24 @@ fn create_tool_calls_frame(
         .iter()
         .enumerate()
         .flat_map(|(i, call)| {
+            let mut tc1 = json!({
+                "index": i,
+                "id": call.id,
+                "type": "function",
+                "function": {
+                    "name": call.name,
+                    "arguments": ""
+                }
+            });
+            if let Some(extra) = call.extra_content.as_ref().filter(|v| !v.is_null()) {
+                tc1["extra_content"] = extra.clone();
+            }
             let choice1 = json!({
               "index": 0,
               "delta": {
                 "role": "assistant",
                 "content": null,
-                "tool_calls": [
-                  {
-                    "index": i,
-                    "id": call.id,
-                    "type": "function",
-                    "function": {
-                      "name": call.name,
-                      "arguments": ""
-                    }
-                  }
-                ]
+                "tool_calls": [tc1]
               },
               "finish_reason": null
             });
@@ -923,14 +925,18 @@ fn ret_non_stream(id: &str, model: &str, created: i64, output: &ChatCompletionsO
             .tool_calls
             .iter()
             .map(|call| {
-                json!({
+                let mut tc = json!({
                     "id": call.id,
                     "type": "function",
                     "function": {
                         "name": call.name,
                         "arguments": call.arguments.to_string(),
                     }
-                })
+                });
+                if let Some(extra) = call.extra_content.as_ref().filter(|v| !v.is_null()) {
+                    tc["extra_content"] = extra.clone();
+                }
+                tc
             })
             .collect();
         json!({
@@ -1021,7 +1027,11 @@ fn parse_messages(message: Vec<Value>) -> Result<Vec<Message>> {
                             ) {
                                 let arguments =
                                     serde_json::from_str(arguments).map_err(|_| err())?;
-                                list.push((id, name.to_string(), arguments));
+                                let extra_content = tool_call
+                                    .get("extra_content")
+                                    .filter(|v| !v.is_null())
+                                    .cloned();
+                                list.push((id, name.to_string(), arguments, extra_content));
                             } else {
                                 return Err(err());
                             }
@@ -1043,13 +1053,17 @@ fn parse_messages(message: Vec<Value>) -> Result<Vec<Message>> {
 
                     if tool_calls.len() == tool_values.len() {
                         let mut list = vec![];
-                        for ((id, name, arguments), (value, tool_call_id)) in
+                        for ((id, name, arguments, extra_content), (value, tool_call_id)) in
                             tool_calls.into_iter().zip(tool_values.into_iter())
                         {
                             if id != tool_call_id {
                                 return Err(err());
                             }
-                            list.push(ToolResult::new(ToolCall::new(name, arguments, id), value))
+                            list.push(ToolResult::new(
+                                ToolCall::new(name, arguments, id)
+                                    .with_extra_content(extra_content),
+                                value,
+                            ))
                         }
                         output.push(Message::new(
                             MessageRole::Assistant,
@@ -1094,4 +1108,58 @@ fn parse_tools(tools: Option<Vec<Value>>) -> Result<Option<Vec<FunctionDeclarati
         }
     }
     Ok(Some(functions))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_serve_round_trips_extra_content() {
+        let extra = json!({ "google": { "thought_signature": "sig_proxy_1" } });
+        let messages = parse_messages(vec![
+            json!({ "role": "user", "content": "hi" }),
+            json!({
+                "role": "assistant",
+                "content": null,
+                "tool_calls": [{
+                    "id": "call_1",
+                    "type": "function",
+                    "function": { "name": "ping", "arguments": "{}" },
+                    "extra_content": extra,
+                }]
+            }),
+            json!({
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": "{\"ok\":true}"
+            }),
+        ])
+        .unwrap();
+        assert_eq!(messages.len(), 2);
+        match &messages[1].content {
+            MessageContent::ToolCalls(tc) => {
+                assert_eq!(tc.tool_results[0].call.thought_signature(), Some("sig_proxy_1"));
+            }
+            other => panic!("expected ToolCalls, got {other:?}"),
+        }
+
+        let output = ChatCompletionsOutput {
+            text: String::new(),
+            tool_calls: vec![
+                ToolCall::new("ping".into(), json!({}), Some("call_1".into()))
+                    .with_thought_signature(Some("sig_proxy_1".into())),
+            ],
+            id: Some("chatcmpl-1".into()),
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            extra: None,
+        };
+        let bytes = ret_non_stream("id", "gemini-4-neon", 0, &output);
+        let parsed: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            parsed["choices"][0]["message"]["tool_calls"][0]["extra_content"]["google"]["thought_signature"],
+            "sig_proxy_1"
+        );
+    }
 }

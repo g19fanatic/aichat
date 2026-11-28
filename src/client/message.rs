@@ -183,6 +183,8 @@ pub struct MessageContentToolCalls {
     pub tool_results: Vec<ToolResult>,
     pub text: String,
     pub sequence: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rounds: Vec<usize>,
 }
 
 impl MessageContentToolCalls {
@@ -191,13 +193,46 @@ impl MessageContentToolCalls {
             tool_results,
             text,
             sequence: false,
+            rounds: vec![],
         }
     }
 
     pub fn merge(&mut self, tool_results: Vec<ToolResult>, _text: String) {
+        if self.rounds.is_empty() && !self.tool_results.is_empty() {
+            self.rounds.push(self.tool_results.len());
+        }
+        if !tool_results.is_empty() {
+            self.rounds.push(tool_results.len());
+        }
         self.tool_results.extend(tool_results);
         self.text.clear();
         self.sequence = true;
+    }
+
+    /// Split `tool_results` back into per-round batches.
+    /// Preserves parallel calls within each round even after multi-round `merge()` calls,
+    /// while remaining backward-compatible with legacy serialized sessions that lack `rounds`.
+    pub fn grouped_tool_results(&self) -> Vec<&[ToolResult]> {
+        if self.tool_results.is_empty() {
+            return vec![];
+        }
+        if !self.rounds.is_empty()
+            && self.rounds.iter().all(|&n| n > 0)
+            && self.rounds.iter().sum::<usize>() == self.tool_results.len()
+        {
+            let mut groups = Vec::with_capacity(self.rounds.len());
+            let mut offset = 0;
+            for &count in &self.rounds {
+                groups.push(&self.tool_results[offset..offset + count]);
+                offset += count;
+            }
+            return groups;
+        }
+        if !self.sequence {
+            vec![self.tool_results.as_slice()]
+        } else {
+            self.tool_results.chunks(1).collect()
+        }
     }
 }
 
@@ -232,4 +267,52 @@ pub fn extract_system_message(messages: &mut Vec<Message>) -> Option<String> {
         return Some(system_message.content.to_text());
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::function::ToolCall;
+    use serde_json::json;
+
+    fn make_tr(name: &str, sig: Option<&str>) -> ToolResult {
+        let call = ToolCall::new(name.into(), json!({}), Some(format!("id_{name}")))
+            .with_thought_signature(sig.map(|s| s.to_string()));
+        ToolResult::new(call, json!({"ok": true}))
+    }
+
+    #[test]
+    fn test_grouped_tool_results_parallel_and_multi_round() {
+        // Round 1: two parallel calls (only first has thought_signature)
+        let mut tc = MessageContentToolCalls::new(
+            vec![make_tr("a", Some("sig1")), make_tr("b", None)],
+            String::new(),
+        );
+        let r1 = tc.grouped_tool_results();
+        assert_eq!(r1.len(), 1);
+        assert_eq!(r1[0].len(), 2);
+
+        // Round 2: one sequential call
+        tc.merge(vec![make_tr("c", Some("sig2"))], String::new());
+        let r2 = tc.grouped_tool_results();
+        assert_eq!(r2.len(), 2);
+        assert_eq!(r2[0].len(), 2);
+        assert_eq!(r2[0][0].call.name, "a");
+        assert_eq!(r2[0][1].call.name, "b");
+        assert_eq!(r2[1].len(), 1);
+        assert_eq!(r2[1][0].call.name, "c");
+
+        // Legacy deserialization without `rounds` field still falls back to 1-per-round when sequence=true
+        let legacy: MessageContentToolCalls = serde_json::from_value(json!({
+            "tool_results": [make_tr("x", None), make_tr("y", None)],
+            "text": "",
+            "sequence": true
+        }))
+        .unwrap();
+        assert!(legacy.rounds.is_empty());
+        let groups = legacy.grouped_tool_results();
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[0].len(), 1);
+        assert_eq!(groups[1].len(), 1);
+    }
 }

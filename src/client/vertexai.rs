@@ -205,35 +205,51 @@ pub async fn gemini_chat_completions_streaming(
         let data: Value = response_to_json(res).await?;
         catch_error(&data, status.as_u16())?;
     } else {
-        let handle = |value: &str| -> Result<()> {
-            let data: Value = serde_json::from_str(value)?;
-            debug!("stream-data: {data}");
-            if let Some(parts) = data["candidates"][0]["content"]["parts"].as_array() {
-                for (i, part) in parts.iter().enumerate() {
-                    if let Some(text) = part["text"].as_str() {
-                        if i > 0 {
-                            handler.text("\n\n")?;
-                        }
-                        handler.text(text)?;
-                    } else if let (Some(name), Some(args)) = (
-                        part["functionCall"]["name"].as_str(),
-                        part["functionCall"]["args"].as_object(),
-                    ) {
-                        handler.tool_call(ToolCall::new(name.to_string(), json!(args), None))?;
-                    }
-                }
-            } else if let Some("SAFETY") = data["promptFeedback"]["blockReason"]
-                .as_str()
-                .or_else(|| data["candidates"][0]["finishReason"].as_str())
-            {
-                bail!("Blocked due to safety")
-            }
-
-            Ok(())
-        };
+        let handle = |value: &str| -> Result<()> { gemini_handle_stream_chunk(value, handler) };
         json_stream(res.bytes_stream(), handle).await?;
     }
     Ok(())
+}
+
+fn gemini_handle_stream_chunk(value: &str, handler: &mut SseHandler) -> Result<()> {
+    let data: Value = serde_json::from_str(value)?;
+    debug!("stream-data: {data}");
+    if let Some(parts) = data["candidates"][0]["content"]["parts"].as_array() {
+        for (i, part) in parts.iter().enumerate() {
+            if let Some(text) = part["text"].as_str() {
+                if i > 0 {
+                    handler.text("\n\n")?;
+                }
+                handler.text(text)?;
+            } else if let Some(call) = extract_gemini_function_call(part) {
+                handler.tool_call(call)?;
+            }
+        }
+    } else if let Some("SAFETY") = data["promptFeedback"]["blockReason"]
+        .as_str()
+        .or_else(|| data["candidates"][0]["finishReason"].as_str())
+    {
+        bail!("Blocked due to safety")
+    }
+
+    Ok(())
+}
+
+fn extract_gemini_function_call(part: &Value) -> Option<ToolCall> {
+    let fc = part.get("functionCall")?.as_object()?;
+    let name = fc.get("name")?.as_str()?;
+    let args = fc
+        .get("args")
+        .filter(|v| !v.is_null())
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let thought_signature = part
+        .get("thoughtSignature")
+        .or_else(|| part.get("thought_signature"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string());
+    Some(ToolCall::new(name.to_string(), args, None).with_thought_signature(thought_signature))
 }
 
 async fn embeddings(builder: RequestBuilder, _model: &Model) -> Result<EmbeddingsOutput> {
@@ -276,11 +292,8 @@ fn gemini_extract_chat_completions_text(data: &Value) -> Result<ChatCompletionsO
             if let Some(text) = part["text"].as_str() {
                 text_parts.push(text);
             }
-            if let (Some(name), Some(args)) = (
-                part["functionCall"]["name"].as_str(),
-                part["functionCall"]["args"].as_object(),
-            ) {
-                tool_calls.push(ToolCall::new(name.to_string(), json!(args), None));
+            if let Some(call) = extract_gemini_function_call(part) {
+                tool_calls.push(call);
             }
         }
     }
@@ -354,30 +367,42 @@ pub fn gemini_build_chat_completions_body(
                             .collect();
                         vec![json!({ "role": role, "parts": parts })]
                     },
-                    MessageContent::ToolCalls(MessageContentToolCalls { tool_results, .. }) => {
-                        let model_parts: Vec<Value> = tool_results.iter().map(|tool_result| {
-                            json!({
-                                "functionCall": {
-                                    "name": tool_result.call.name,
-                                    "args": tool_result.call.arguments,
-                                }
-                            })
-                        }).collect();
-                        let function_parts: Vec<Value> = tool_results.into_iter().map(|tool_result| {
-                            json!({
-                                "functionResponse": {
-                                    "name": tool_result.call.name,
-                                    "response": {
-                                        "name": tool_result.call.name,
-                                        "content": tool_result.output,
+                    MessageContent::ToolCalls(tool_calls) => {
+                        let mut round_messages = Vec::new();
+                        for round in tool_calls.grouped_tool_results() {
+                            let model_parts: Vec<Value> = round
+                                .iter()
+                                .map(|tool_result| {
+                                    let mut part = json!({
+                                        "functionCall": {
+                                            "name": tool_result.call.name,
+                                            "args": tool_result.call.arguments,
+                                        }
+                                    });
+                                    if let Some(sig) = tool_result.call.thought_signature() {
+                                        part["thoughtSignature"] = json!(sig);
                                     }
-                                }
-                            })
-                        }).collect();
-                        vec![
-                            json!({ "role": "model", "parts": model_parts }),
-                            json!({ "role": "function", "parts": function_parts }),
-                        ]
+                                    part
+                                })
+                                .collect();
+                            let function_parts: Vec<Value> = round
+                                .iter()
+                                .map(|tool_result| {
+                                    json!({
+                                        "functionResponse": {
+                                            "name": tool_result.call.name,
+                                            "response": {
+                                                "name": tool_result.call.name,
+                                                "content": tool_result.output,
+                                            }
+                                        }
+                                    })
+                                })
+                                .collect();
+                            round_messages.push(json!({ "role": "model", "parts": model_parts }));
+                            round_messages.push(json!({ "role": "function", "parts": function_parts }));
+                        }
+                        round_messages
                     }
                 }
         })
@@ -536,5 +561,129 @@ fn strip_model_version(name: &str) -> &str {
     match name.split_once('@') {
         Some((v, _)) => v,
         None => name,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::function::ToolResult;
+    use crate::utils::create_abort_signal;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    #[test]
+    fn test_gemini_extract_non_stream_thought_signatures() {
+        let data = json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "thoughtSignature": "sig_round_1",
+                            "functionCall": {
+                                "name": "get_weather",
+                                "args": { "city": "NYC" }
+                            }
+                        },
+                        {
+                            "functionCall": {
+                                "name": "get_time"
+                            }
+                        }
+                    ]
+                }
+            }],
+            "usageMetadata": {
+                "promptTokenCount": 12,
+                "candidatesTokenCount": 8
+            }
+        });
+        let out = gemini_extract_chat_completions_text(&data).unwrap();
+        assert_eq!(out.tool_calls.len(), 2);
+        assert_eq!(out.tool_calls[0].name, "get_weather");
+        assert_eq!(out.tool_calls[0].arguments, json!({ "city": "NYC" }));
+        assert_eq!(out.tool_calls[0].thought_signature(), Some("sig_round_1"));
+        assert_eq!(out.tool_calls[1].name, "get_time");
+        assert_eq!(out.tool_calls[1].arguments, json!({}));
+        assert_eq!(out.tool_calls[1].thought_signature(), None);
+    }
+
+    #[test]
+    fn test_gemini_stream_chunk_extracts_thought_signature() {
+        let (tx, _rx) = unbounded_channel();
+        let mut handler = SseHandler::new(tx, create_abort_signal());
+        let chunk = json!({
+            "candidates": [{
+                "content": {
+                    "role": "model",
+                    "parts": [
+                        {
+                            "thoughtSignature": "sig_stream_1",
+                            "functionCall": {
+                                "name": "lookup",
+                                "args": { "q": "rust" }
+                            }
+                        }
+                    ]
+                }
+            }]
+        })
+        .to_string();
+        gemini_handle_stream_chunk(&chunk, &mut handler).unwrap();
+        let (_text, calls) = handler.take();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "lookup");
+        assert_eq!(calls[0].thought_signature(), Some("sig_stream_1"));
+    }
+
+    #[test]
+    fn test_gemini_build_body_includes_thought_signature_and_multi_round_turns() {
+        let tr1 = ToolResult::new(
+            ToolCall::new("get_weather".into(), json!({"city": "NYC"}), None)
+                .with_thought_signature(Some("sig_r1".into())),
+            json!({"temp": 72}),
+        );
+        let tr2 = ToolResult::new(
+            ToolCall::new("get_weather".into(), json!({"city": "LA"}), None),
+            json!({"temp": 75}),
+        );
+        let tr3 = ToolResult::new(
+            ToolCall::new("summarize".into(), json!({"cities": 2}), None)
+                .with_thought_signature(Some("sig_r2".into())),
+            json!({"summary": "warm"}),
+        );
+        let mut tc = MessageContentToolCalls::new(vec![tr1, tr2], String::new());
+        tc.merge(vec![tr3], String::new());
+
+        let data = ChatCompletionsData {
+            messages: vec![
+                Message::new(MessageRole::User, MessageContent::Text("Compare weather".into())),
+                Message::new(MessageRole::Assistant, MessageContent::ToolCalls(tc)),
+            ],
+            temperature: None,
+            top_p: None,
+            functions: None,
+            stream: false,
+            cache_content_blocks: vec![],
+            cache_warm: false,
+        };
+        let model = Model::new("gemini", "gemini-4-neon");
+        let body = gemini_build_chat_completions_body(data, &model).unwrap();
+        let contents = body["contents"].as_array().unwrap();
+        // user + round1(model + function) + round2(model + function) = 5 entries
+        assert_eq!(contents.len(), 5);
+        assert_eq!(contents[1]["role"], "model");
+        assert_eq!(contents[1]["parts"].as_array().unwrap().len(), 2);
+        assert_eq!(contents[1]["parts"][0]["thoughtSignature"], "sig_r1");
+        assert_eq!(contents[1]["parts"][0]["functionCall"]["name"], "get_weather");
+        assert!(contents[1]["parts"][1].get("thoughtSignature").is_none());
+        assert_eq!(contents[2]["role"], "function");
+        assert_eq!(contents[2]["parts"].as_array().unwrap().len(), 2);
+        assert_eq!(contents[3]["role"], "model");
+        assert_eq!(contents[3]["parts"].as_array().unwrap().len(), 1);
+        assert_eq!(contents[3]["parts"][0]["thoughtSignature"], "sig_r2");
+        assert_eq!(contents[3]["parts"][0]["functionCall"]["name"], "summarize");
+        assert_eq!(contents[4]["role"], "function");
+        assert_eq!(contents[4]["parts"].as_array().unwrap().len(), 1);
     }
 }
